@@ -1,0 +1,12 @@
+log/
+log.DEV/
+log.STABLE/
+build/
+install/
+.pip-cache/
+.zoslib_hooks/
+eza/
+lib/
+*.o
+dist/
+user_shims.*

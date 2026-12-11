@@ -1,0 +1,226 @@
+# bump: eza-version /EZA_VERSION="(.*)"/ https://github.com/eza-community/eza.git|*
+EZA_VERSION="0.23.5"
+
+###
+### Build control file for the eza port
+###
+### RUST CLI TOOL: a modern replacement for ls, cross-compiled from
+### LoP and linked as a z/OS executable.
+###
+
+export ZOPEN_PROJECT_NAME="eza"
+export ZOPEN_BUILD_LINE="STABLE"
+export ZOPEN_STABLE_URL="https://github.com/eza-community/eza.git"
+export ZOPEN_STABLE_TAG="v${EZA_VERSION}"
+export ZOPEN_STABLE_DEPS="coreutils zoslib"
+export ZOPEN_DEV_URL="https://github.com/eza-community/eza.git"
+export ZOPEN_DEV_DEPS="coreutils zoslib"
+export ZOPEN_CATEGORIES="utilities"
+export ZOPEN_RUNTIME_DEPS=""
+
+export ZOPEN_COMP=CLANG
+export ZOPEN_BOOTSTRAP="skip"
+export ZOPEN_CONFIGURE="skip"
+export ZOPEN_MAKE="zopen_build_all"
+export ZOPEN_CHECK="zopen_check"
+export ZOPEN_INSTALL="zopen_install_all"
+
+ZOS_CLANGXX="${ZOS_CLANGXX:-$(command -v clang++ 2>/dev/null || echo /home/haritha/install_test/usr/lpp/IBM/oelcpp/v3r0/bin/clang++)}"
+ZOS_CLANG="${ZOS_CLANG:-$(command -v clang 2>/dev/null || echo /home/haritha/install_test/usr/lpp/IBM/oelcpp/v3r0/bin/clang)}"
+
+# Framework library (binary-safe LoP transfer, GOFF validation)
+if [ -z "${ZOPEN_LOP_LIB}" ]; then
+  if [ -f "${MYDIR}/zopen-lop-lib" ]; then
+    ZOPEN_LOP_LIB="${MYDIR}/zopen-lop-lib"
+  else
+    printError "zopen-lop-lib not found (set ZOPEN_LOP_LIB)"
+    return 4
+  fi
+fi
+. "${ZOPEN_LOP_LIB}"
+
+ZOPEN_LOP_SUPPORT_DIR="${ZOPEN_LOP_SUPPORT_DIR:-$(dirname "${ZOPEN_LOP_LIB}")/lop-support}"
+
+zopen_get_version() {
+  echo "${EZA_VERSION}"
+}
+
+zopen_init() {
+  if [ -x "eza" ]; then
+    echo "[INFO] Pre-built eza already present"
+    return 0
+  fi
+
+  lop_check || return 4
+
+  # package the source (with our patches from patches/)
+  EZA_PORT_DIR=$(cd .. && pwd)
+  echo "[INFO] Packaging eza sources for LoP..."
+  SRC_TARBALL="/tmp/eza_src_$$.tar"
+  GTAR="${ZOPEN_GTAR}"
+  if [ -z "${GTAR}" ] && command -v gtar >/dev/null 2>&1; then GTAR=gtar; fi
+  if [ -z "${GTAR}" ]; then
+    for _t in /home/haritha/zopen_23may/zopen/usr/local/altbin/tar; do
+      [ -x "${_t}" ] && GTAR="${_t}" && break
+    done
+  fi
+  "${GTAR}" cf "${SRC_TARBALL}" Cargo.toml Cargo.lock build.rs src benches || {
+    printError "failed to create source tarball"; return 4
+  }
+
+  ${LOP_SSH} "${LOP_HOST}" "rm -rf ${LOP_WORK_DIR} && mkdir -p ${LOP_WORK_DIR}" || return 4
+  lop_put_file "${SRC_TARBALL}" "${LOP_WORK_DIR}/src.tar" || { rm -f "${SRC_TARBALL}"; return 4; }
+  rm -f "${SRC_TARBALL}"
+
+  echo "[INFO] Building eza on LoP..."
+  if ! lop_eza_build; then
+    printError "eza build on LoP failed"
+    lop_cleanup
+    return 4
+  fi
+
+  # retrieve objects, re-archive, link
+  mkdir -p lib
+  NOBJS=$(lop_rust_retrieve "lib/libeza_all.a") || {
+    printError "object retrieval failed"
+    lop_cleanup
+    return 4
+  }
+  echo "[INFO] ${NOBJS} GOFF objects archived"
+  lop_cleanup force
+
+  # link the executable (with user_shims for the LE POSIX functions)
+  echo "[INFO] Linking eza on z/OS..."
+  cat > user_shims.c <<'SHIMEOF'
+#ifdef __cplusplus
+extern "C" {
+#endif
+#define _UNIX03_SOURCE
+#define _XOPEN_SOURCE 600
+#include <sys/types.h>
+#include <pwd.h>
+#include <grp.h>
+extern int getpwuid_r(uid_t, struct passwd *, char *, size_t, struct passwd **);
+extern int getgrgid_r(gid_t, struct group *, char *, size_t, struct group **);
+int _posix_getpwuid_r(uid_t uid, struct passwd *pwd, char *buf, size_t buflen, struct passwd **result) {
+    return getpwuid_r(uid, pwd, buf, buflen, result);
+}
+int _posix_getgrgid_r(gid_t gid, struct group *grp, char *buf, size_t buflen, struct group **result) {
+    return getgrgid_r(gid, grp, buf, buflen, result);
+}
+#ifdef __cplusplus
+}
+#endif
+SHIMEOF
+  chtag -tc ISO8859-1 user_shims.c 2>/dev/null
+  "${ZOS_CLANG}" -mzos-target=zosv2r5 -march=z13 -fzos-le-char-mode=ascii \
+    -c user_shims.c -o user_shims.o || return 4
+  "${ZOS_CLANGXX}" -mzos-target=zosv2r5 -march=z13 -fzos-le-char-mode=ascii \
+    -o eza user_shims.o lib/libeza_all.a \
+    -L"${ZOSLIB_HOME}/lib" -lzoslib \
+    "${ZOPEN_LOP_SUPPORT_DIR}/zos_shims.o" || {
+    printError "failed to link eza"
+    return 4
+  }
+  rm -f user_shims.c user_shims.o
+  ls -lh eza
+  return 0
+}
+
+lop_eza_build() {
+  ${LOP_SSH} "${LOP_HOST}" \
+    WORK_DIR="${LOP_WORK_DIR}" \
+    RUSTC_BIN="${LOP_RUSTC}" \
+    CARGO_BIN="${LOP_CARGO}" \
+    CARGO_HOME_BIN="${LOP_CARGO_HOME_BIN}" \
+    RUST_TARGET_TRIPLE="${RUST_TARGET}" \
+    LLVM_AR_BIN="${LOP_LLVM_AR}" \
+    LLC_BIN="${LOP_LLC}" \
+    bash <<'LOP_EZA_EOF'
+set -e
+cd "$WORK_DIR"
+mkdir -p src && tar xf src.tar -C src
+cd src
+
+export PATH="$CARGO_HOME_BIN:$PATH"
+export RUSTC="$RUSTC_BIN"
+
+# the zos.patch (applied by zopen-build) already contains the
+# [patch.crates-io] section with the overlay paths
+
+echo "[LoP] cargo build --release eza"
+"$CARGO_BIN" build --no-default-features --release --target "$RUST_TARGET_TRIPLE" --ignore-rust-version 2>&1 | tail -3 || echo "[LoP] note: link failure expected"
+
+ls target/$RUST_TARGET_TRIPLE/release/deps/eza*.rcgu.o >/dev/null 2>&1 || { echo "[LoP] ERROR: eza objects missing"; exit 1; }
+
+SYSROOT=$("$RUSTC_BIN" --print sysroot)
+mkdir -p "$WORK_DIR/objflat"
+i=0
+for lib in "$WORK_DIR"/src/target/$RUST_TARGET_TRIPLE/release/deps/*.rlib; do
+  d="$WORK_DIR/x$i"; mkdir -p "$d"
+  (cd "$d" && "$LLVM_AR_BIN" x "$lib" 2>/dev/null || true)
+  i=$((i+1))
+done
+d="$WORK_DIR/x$i"; mkdir -p "$d"
+cp "$WORK_DIR"/src/target/$RUST_TARGET_TRIPLE/release/deps/eza*.rcgu.o "$d"/ 2>/dev/null || true
+i=$((i+1))
+for lib in "$SYSROOT"/lib/rustlib/$RUST_TARGET_TRIPLE/lib/*.rlib; do
+  case "$lib" in *.old) continue;; esac
+  d="$WORK_DIR/x$i"; mkdir -p "$d"
+  (cd "$d" && "$LLVM_AR_BIN" x "$lib" 2>/dev/null || true)
+  i=$((i+1))
+done
+for ez_d in "$WORK_DIR"/x*; do
+  [ -d "$ez_d" ] || continue
+  for f in "$ez_d"/*.o; do
+    [ -f "$f" ] || continue
+    m=$(xxd -p -l 2 "$f" 2>/dev/null || echo xx)
+    if [ "$m" = "4243" ]; then
+      "$LLC_BIN" -mtriple=$RUST_TARGET_TRIPLE -filetype=obj -o "$WORK_DIR/objflat/$(basename $ez_d)_$(basename $f)" "$f"
+    elif [ "$m" = "03f0" ]; then
+      cp "$f" "$WORK_DIR/objflat/$(basename $ez_d)_$(basename $f)"
+    fi
+  done
+done
+rm -rf "$WORK_DIR"/x*
+N=$(ls "$WORK_DIR"/objflat/*.o | wc -l)
+echo "[LoP] collected $N GOFF objects"
+tar czf "$WORK_DIR/objects.tar.gz" --owner=0 --group=0 --numeric-owner -C "$WORK_DIR/objflat" .
+echo "[LoP] LOP_EZA_BUILD_DONE"
+LOP_EZA_EOF
+}
+
+zopen_build_all() {
+  if [ ! -x "eza" ]; then
+    printError "eza binary not found (zopen_init did not run?)"
+    return 4
+  fi
+  ./eza --version || return 4
+  ./eza /tmp >/dev/null || return 4
+  return 0
+}
+
+zopen_install_all() {
+  mkdir -p "${ZOPEN_INSTALL_DIR}/bin"
+  cp eza "${ZOPEN_INSTALL_DIR}/bin/"
+  chmod +x "${ZOPEN_INSTALL_DIR}/bin/eza"
+  return 0
+}
+
+zopen_check_results() {
+  dir="$1"
+  pfx="$2"
+  chk="$1/$2_check.log"
+  passed=$(grep -c "replacement for ls" "${chk}" 2>/dev/null); passed=${passed:-0}
+  echo "actualFailures:0"
+  echo "totalTests:${passed}"
+  echo "expectedFailures:0"
+  echo "expectedTotalTests:1"
+}
+
+
+zopen_check() {
+  ./eza --version || return 1
+  ./eza /tmp >/dev/null || return 1
+  return 0
+}
